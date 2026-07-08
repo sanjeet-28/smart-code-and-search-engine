@@ -1,0 +1,11 @@
+Metric,BaselineMs,OptimizedMs,SpeedupFactor
+KeywordSearch,0.13124,0.00311976,42.0673
+PrefixAutocomplete,1.98522,0.08755,22.6753
+SubstringSearch,3.79205,6.71708,0.564539
+TopKRetrieval,1.00568,0.7896,1.27366
+IndexedFiles,298,0,0
+TotalTokens,341546,0,0
+UniqueTokens,15652,0,0
+BuildTimeMs,2886.05,0,0
+RamUsageMb,30.5977,0,0
+QueryThroughput,320537,0,0

@@ -1,0 +1,280 @@
+================================================================================
+  SMART CODE SEARCH & SIMILARITY ENGINE — PROJECT DESCRIPTION
+================================================================================
+
+--------------------------------------------------------------------------------
+1. OVERVIEW
+--------------------------------------------------------------------------------
+The Smart Code Search & Similarity Engine is a high-performance, dependency-light
+lexical indexer and code search engine written in modern C++17. It recursively
+crawls a source-code directory, lexes and parses each file into a stream of
+tokens, builds an in-memory inverted index and a prefix Trie, and then answers
+interactive search queries against that index in microseconds.
+
+The project is deliberately built "from first principles" — the core data
+structures (inverted index, Trie) and algorithms (KMP substring search,
+Levenshtein edit distance, min-heap Top-K selection) are hand-implemented rather
+than pulled from heavyweight libraries. It targets multi-language codebases and
+supports C++, Python, Java, and JavaScript source files.
+
+It ships as three executables:
+  - smart_search.exe     : interactive command-line search tool
+  - test_runner.exe      : lightweight custom test harness (6 suites)
+  - benchmark_runner.exe : automated performance/benchmarking runner
+
+Platform notes: developed and benchmarked primarily on Windows (uses the Win32
+API for directory crawling and PSAPI for RAM measurement), but the crawler has a
+portable POSIX fallback path using std::filesystem for Unix/Linux.
+
+
+--------------------------------------------------------------------------------
+2. HIGH-LEVEL PIPELINE
+--------------------------------------------------------------------------------
+   Directory
+      |
+      v
+  [FileSystem crawler]  -- recursively finds *.cpp/.cc/.h/.hpp/.py/.java/.js
+      |
+      v
+  [CodeParser]          -- lexes each file (strips comments/strings), then runs a
+      |                    language-aware parser to tag tokens with roles
+      |                    (class / function / variable / keyword)
+      v
+  [InvertedIndex]  +  [Trie]
+      |                    inverted index: token -> posting list (occurrences)
+      |                    trie:           prefix tree of all tokens
+      v
+  [SearchEngine]        -- runs a chosen search strategy, scores results with a
+      |                    Ranker, and selects Top-K via a min-heap
+      v
+  [Results / History]   -- ranked file matches with line numbers + code snippets;
+                           queries recorded in SearchHistory
+
+
+--------------------------------------------------------------------------------
+3. CORE COMPONENTS (module by module)
+--------------------------------------------------------------------------------
+
+3.1 FileSystem (utils/FileSystem.h/.cpp) — the crawler
+    - getFilesRecursive(dir, extensions): recursively walks a directory and
+      returns every file whose lowercased extension is in the requested set.
+        * On Windows (_WIN32): uses the native Win32 API — FindFirstFileA /
+          FindNextFileA / FindClose — recursing into subdirectories manually.
+        * On Unix/Linux: uses std::filesystem::recursive_directory_iterator,
+          silently ignoring permission/access errors.
+    - readFileContent(path, out): reads an entire file into a string (binary mode).
+    - getExtension(path): returns the lowercased extension after the last '.',
+      correctly handling paths where the dot is in a directory name (returns "").
+
+3.2 StringUtils (utils/StringUtils.h/.cpp) — string helpers
+    - toLower / toLowerCopy: case folding (the whole engine is case-insensitive
+      at the index level).
+    - trim: strips leading/trailing whitespace.
+    - split: splits a string on a delimiter.
+    - tokenizeCode: extracts contiguous [A-Za-z0-9_] runs from a string (used to
+      break multi-word queries into individual query tokens).
+
+3.3 CodeParser (parser/CodeParser.h/.cpp) — the lexer + language parser
+    A single static class that turns a source file into a ParsedDocument.
+
+    Data model:
+      - CodeToken      : { text, lineNumber, isSymbol }  (one lexed token)
+      - TokenRole      : bitmask enum — KEYWORD / CLASS / FUNCTION / VARIABLE
+      - TokenOccurrence: { filePath, frequency, lineNumbers[], roles bitmask }
+      - ParsedDocument : { filePath, language, tokens map, totalTokens }
+
+    parse(filePath):
+      1. Reads the file, detects language from extension
+         (cpp/h/hpp/cc/cxx -> "cpp"; py -> "python"; java -> "java";
+          js/jsx/ts/tsx -> "javascript"; otherwise "unknown").
+      2. lexCode(): a hand-written single-pass lexer that:
+           * tracks the current line number,
+           * strips C-style // and /* */ comments (C++/Java/JS),
+           * strips "..." and '...' string literals, JS template `...` literals,
+           * strips Python # comments and triple-quoted """ / ''' docstrings,
+           * emits identifier tokens ([A-Za-z0-9_]+) as non-symbol tokens and
+             single punctuation characters as "symbol" tokens.
+      3. A language-specific parser pass tags identifier tokens with roles by
+         looking at neighboring tokens (a lightweight heuristic parser):
+           * class/struct/interface/enum NAME       -> NAME gets ROLE_CLASS
+           * def NAME  /  function NAME  /  NAME(    -> NAME gets ROLE_FUNCTION
+             (with guards so if/while/for/switch/catch/return/sizeof/new/etc.
+              are not mistaken for function calls)
+           * Type NAME ; | = | ,   /   const|let|var NAME   /   NAME =
+                                                     -> NAME gets ROLE_VARIABLE
+      4. Keyword tokens are additionally OR'd with ROLE_KEYWORD using per-language
+         keyword sets (full C++, Python, Java, and JS reserved-word lists).
+      5. All tokens are lowercased and aggregated into the document's token map,
+         accumulating frequency, unique line numbers, and a merged role bitmask.
+
+3.4 InvertedIndex (index/InvertedIndex.h/.cpp) — the search index
+    - Backed by std::unordered_map<string, vector<TokenOccurrence>>:
+      token -> posting list, one TokenOccurrence per file that contains it.
+    - addDocument(doc): merges a parsed document's tokens into the index,
+      guarding against indexing the same file twice (tracks indexedFiles set).
+    - lookup(token): case-insensitive O(1)-average hash lookup returning the
+      posting list — this is the O(L) fast path the whole engine relies on.
+    - Bookkeeping: getUniqueTokenCount, getDocumentCount, hasDocument, clear,
+      and getRawIndex (exposed so the benchmark can simulate a linear scan and
+      the spell-checker can iterate the whole vocabulary).
+
+3.5 Trie (index/Trie.h/.cpp) — prefix autocomplete
+    - TrieNode: unordered_map<char, unique_ptr<TrieNode>> children, an
+      isEndOfWord flag, and the full word cached at terminal nodes.
+    - insert / search / searchPrefix: standard case-insensitive trie operations.
+    - getAutocomplete(prefix, limit): walks to the prefix node then DFS-collects
+      completions. Children are visited in sorted-key order, so suggestions are
+      deterministic and alphabetical, capped at 'limit'.
+
+3.6 Ranker (search/Ranker.h/.cpp) — relevance scoring
+    A virtual (overridable) scorer. calculateScore combines:
+      1. Term frequency         : + frequency * 1.0
+      2. Exact case match bonus : + 10.0 when the query casing equals the token
+      3. Role bonuses:
+           - Targeted search (class/function/variable filter): +100.0 when the
+             occurrence's role matches the user's explicit intent.
+           - General keyword search: rewards definitions over plain usage —
+             CLASS +15, FUNCTION +10, VARIABLE +5.
+
+3.7 SearchEngine (search/SearchEngine.h/.cpp) — query orchestration
+    Holds const references to an InvertedIndex and a Trie. Supports these
+    SearchType strategies:
+      - KEYWORD    : single-token index lookup, scored by the Ranker.
+      - CLASS / FUNCTION / VARIABLE : keyword lookup filtered to occurrences
+                     carrying the corresponding role bitmask.
+      - MULTI_KEYWORD : tokenizes the query, unions posting lists per file,
+                     merges/sorts line numbers, and applies a multi-word match
+                     bonus (score *= 1 + matchRatio*2, i.e. up to 3x when every
+                     query term appears in the file).
+      - PREFIX     : expands the prefix via the Trie (up to 50 completions), then
+                     aggregates the posting lists of all completions per file.
+      - EXACT      : true substring search. First prunes candidate files by
+                     intersecting the posting lists of the query's tokens, then
+                     runs KMP substring matching on those files' contents (case-
+                     insensitively), mapping byte offsets back to line numbers.
+                     Exact matches get a high base score (150 + 10 per hit).
+
+    Top-K selection:
+      - search(): computes all results, then selectTopK() keeps the best K using
+        a std::priority_queue min-heap (O(M log K)), with an alphabetical file
+        tie-breaker. Results are returned highest-score-first.
+      - searchWithFullSort(): an alternative that sorts ALL results and truncates
+        — kept purely so the benchmark can compare heap vs. full-sort.
+
+    Spelling suggestions:
+      - suggestCorrections(token): scans the index vocabulary, prunes candidates
+        whose length differs by >2, computes Levenshtein distance, keeps those
+        with distance <= 2, and returns the closest (ties broken alphabetically).
+        The CLI offers "Did you mean ...?" when a single-word keyword search
+        returns nothing.
+
+3.8 SearchHistory (history/SearchHistory.h/.cpp) — query analytics
+    - addQuery: maintains a most-recent-first list (bounded, default 10, moves a
+      repeated query back to the front) plus a frequency map.
+    - getRecentSearches / getFrequentSearches: recency list and the top-N most
+      frequent queries (descending frequency, alphabetical tie-break).
+
+3.9 Algorithm utilities
+    - KmpSearch (utils/KmpSearch.h/.cpp): Knuth-Morris-Pratt exact substring
+      search with an LPS (longest-prefix-suffix) table for O(N+M) matching, plus
+      a naive substring searcher used as the benchmark baseline.
+    - EditDistance (utils/EditDistance.h/.cpp): Levenshtein distance via dynamic
+      programming, using two rolling rows and swapping args to the shorter string
+      so space is O(min(N, M)).
+
+
+--------------------------------------------------------------------------------
+4. APPLICATIONS / ENTRY POINTS
+--------------------------------------------------------------------------------
+
+4.1 smart_search.exe (src/main.cpp) — interactive CLI
+    - Prompts for a directory, recursively indexes all supported files, and
+      reports files indexed, total tokens, unique tokens, build time (ms), and
+      RAM working-set usage (MB, via PSAPI on Windows).
+    - Menu-driven search with 9 options: Keyword, Class, Function, Variable,
+      Multi-Keyword, Prefix, Exact Substring, Trie Autocomplete, and View Search
+      History.
+    - For each result it prints the relevance score, the matching file path, the
+      line numbers where the token occurred (first 5, "+N more"), and 1-2 actual
+      code-line snippets pulled live from the file.
+    - Records every query in SearchHistory and offers spelling suggestions on
+      empty keyword results.
+
+4.2 test_runner.exe (tests/) — custom test harness
+    - A hand-rolled harness (no external framework) that runs 6 suites:
+      Utils, Parser, Index, Trie, Search, History — each a bool-returning
+      function reporting [ RUN ] / [ OK ] / [FAIL ], with an overall pass count.
+    - tests/data/ contains sample source files (test_cpp.cpp, test_python.py,
+      test_java.java, test_js.js) used as fixtures.
+
+4.3 benchmark_runner.exe (benchmarks/benchmark_runner.cpp) — performance runner
+    - Indexes a target directory and measures indexing time, memory, and query
+      throughput, then runs head-to-head algorithmic comparisons:
+        * Inverted index lookup vs. linear per-file scan
+        * Trie autocomplete vs. linear vocabulary prefix scan
+        * KMP vs. naive substring search
+        * Min-heap Top-K vs. full-sort Top-K
+    - Emits results (see benchmarks.csv and the README benchmark table).
+
+
+--------------------------------------------------------------------------------
+5. DIRECTORY LAYOUT
+--------------------------------------------------------------------------------
+   include/                 public headers (mirrors src/ layout)
+     parser/CodeParser.h
+     index/{InvertedIndex,Trie}.h
+     search/{SearchEngine,Ranker}.h
+     history/SearchHistory.h
+     utils/{FileSystem,StringUtils,KmpSearch,EditDistance}.h
+   src/                     implementations (+ compiled .o objects)
+     main.cpp               interactive CLI entry point
+     parser/ index/ search/ history/ utils/
+   tests/                   custom test suites + tests/data/ fixtures
+   benchmarks/              benchmark_runner.cpp
+   repos/                   vendored third-party (fmt, googletest) — present but
+                            the core build does NOT depend on them; the shipped
+                            tests use the hand-rolled harness above
+   Makefile                 build script
+   README.md                overview, architecture diagram, benchmark results
+   benchmarks.csv           recorded benchmark output
+   *.exe                    prebuilt executables
+
+
+--------------------------------------------------------------------------------
+6. BUILD & RUN
+--------------------------------------------------------------------------------
+   Requirements : g++ with C++17; make (mingw32-make on Windows, make on Unix).
+   Build        : mingw32-make clean && mingw32-make
+                  (flags: -std=c++17 -Wall -Wextra -Iinclude; Windows links
+                   -lpsapi for memory stats)
+   Targets      : `all` builds test_runner, smart_search, and benchmark_runner.
+
+   Run tests    : .\test_runner.exe
+   Search CLI   : .\smart_search.exe
+   Benchmarks   : .\benchmark_runner.exe [path_to_directory]
+
+
+--------------------------------------------------------------------------------
+7. DESIGN CHARACTERISTICS / COMPLEXITY
+--------------------------------------------------------------------------------
+   - Inverted-index keyword lookup : ~O(L) average (single hash lookup).
+   - Trie prefix autocomplete      : O(prefix length + suggestions collected).
+   - Top-K result selection        : O(M log K) via min-heap.
+   - Exact substring search        : candidate pruning by set intersection, then
+                                      O(N+M) KMP per candidate file.
+   - Spelling suggestions          : length-pruned Levenshtein, O(min(N,M)) space.
+   - Case handling                 : index and Trie are case-insensitive; the
+                                      Ranker rewards exact-case matches.
+   - Dependencies                  : standard library + platform APIs (Win32,
+                                      PSAPI) only for the core engine; no runtime
+                                      dependency on the vendored repos/.
+
+   Reported reference metrics (from README / benchmarks.csv, self-indexing run):
+     298 files, ~341K tokens, ~15.6K unique tokens, ~2.9 s build, ~30.6 MB RAM,
+     ~320K queries/sec; ~42x faster keyword lookup and ~23x faster autocomplete
+     than the linear baselines.
+
+   Positioning: a resume/portfolio-grade systems project demonstrating custom
+   data structures, algorithms, native OS integration, and lexical parsing
+   without leaning on heavy enterprise frameworks.
+================================================================================
