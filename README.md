@@ -111,21 +111,3 @@ To run the automated performance runner on a codebase:
 | **Substring Search** | Naive Substring: `3.7921 ms` | KMP Algorithm: `6.7171 ms` | **0.6x** |
 | **Top-K Retrieval** | Full Result Sort: `1.0057 ms` | Min-Heap Filter: `0.7896 ms` | **1.3x** |
 <!-- BENCHMARK_END -->
-
-
-
-
-
-
-
----
-
-## Internship-Ready Resume Bullet Points
-
-<!-- RESUME_START -->
-- Engineered a high-performance **Smart Code Search & Similarity Engine** in modern C++17, recursively crawlers and lexical parsers for multi-language codebases (C++, Python, Java, JS), processing **298 files** and **341,535 tokens** in **2.88 seconds** under **30.60 MB** memory.
-- Developed a **Hash-based Inverted Index** that mapped code tokens to posting lists, achieving a search lookup latency of **3.1 microseconds** and a query throughput of **320,537 queries/second** (**42.1x speedup** over linear scan baseline).
-- Implemented a **Trie Tree** data structure for autocomplete suggestions, reducing prefix search latency to **87.6 microseconds**, achieving a **22.7x speedup** over sequential vocabulary scans.
-- Optimized query ranking and Top-K result collection using a **Min-Heap (Priority Queue)**, pruning search latency to **0.78 ms** (**1.3x speedup** over sorting all matches).
-- Integrated **Knuth-Morris-Pratt (KMP)** linear-time exact substring search and dynamic programming **Edit Distance** (with $O(\min(N, M))$ space optimization) for case-insensitive spelling suggestions.
-<!-- RESUME_END -->
